@@ -12,9 +12,9 @@ Pi's list comes back and a notification names the reason.
 Two conditions must hold. Otherwise the extension does nothing and Pi behaves as if
 it were not installed.
 
-- Pi runs inside a Rex terminal. Rex sets `REX_SESSION` and `REX_BLOCK` for a terminal
-  it opens, and the extension reads both. Pi started anywhere else stays on its own
-  picker.
+- Pi runs inside a Rex terminal. Rex sets `REX_BLOCK` for a terminal it opens, and the
+  extension reads the session from that block (`rex block inspect`). Pi started
+  anywhere else stays on its own picker.
 - Remote Control is on in Rex, under Settings, Rex Server. Without it Rex answers
   `Rex.app is not accepting actions`, and the extension shows the same instruction
   inside Pi.

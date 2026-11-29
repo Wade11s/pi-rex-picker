@@ -7,12 +7,13 @@ import {
 	openRexPicker,
 	performArgs,
 	readRexContext,
+	resolveSessionId,
 	osc7Sequence,
 	RexUnavailableError,
 	type RexRunner,
 } from "../src/rex.ts";
 
-const context = { sessionId: "session:01a1", blockId: "block:01a1" };
+const context = { blockId: "block:01a1" };
 
 const appList = JSON.stringify({
 	clients: [
@@ -21,10 +22,15 @@ const appList = JSON.stringify({
 	],
 });
 
+const blockInspect = JSON.stringify({ session_id: "session:01a1", block: { block_id: "block:01a1" } });
+
 function runnerReturning(perform: { code: number; stdout?: string; stderr?: string }): RexRunner {
 	return async (args) => {
 		if (args[0] === "client" && args[1] === "ls") {
 			return { code: 0, stdout: appList, stderr: "" };
+		}
+		if (args[0] === "block" && args[1] === "inspect") {
+			return { code: 0, stdout: blockInspect, stderr: "" };
 		}
 		return { code: perform.code, stdout: perform.stdout ?? "", stderr: perform.stderr ?? "" };
 	};
@@ -33,8 +39,9 @@ function runnerReturning(perform: { code: number; stdout?: string; stderr?: stri
 test("missing Rex env leaves the picker inert", async () => {
 	assert.equal(readRexContext({}), undefined);
 	assert.equal(readRexContext({ REX_SESSION: "session:1" }), undefined);
-	assert.deepEqual(readRexContext({ REX_SESSION: "session:1", REX_BLOCK: "block:2" }), {
-		sessionId: "session:1",
+	assert.deepEqual(readRexContext({ REX_BLOCK: "block:2" }), { blockId: "block:2" });
+	// Rex never sets REX_SESSION; whatever it holds is ignored in favour of the block.
+	assert.deepEqual(readRexContext({ REX_SESSION: "session:old", REX_BLOCK: "block:2" }), {
 		blockId: "block:2",
 	});
 
@@ -46,11 +53,35 @@ test("missing Rex env leaves the picker inert", async () => {
 	});
 
 	assert.equal(result.opened, false);
-	assert.match(result.reason ?? "", /Rex/);
+	assert.match(result.reason ?? "", /REX_BLOCK/);
+});
+
+test("readRexContext ignores blank env values", () => {
+	assert.equal(readRexContext({ REX_BLOCK: "   " }), undefined);
+	assert.deepEqual(readRexContext({ REX_BLOCK: " block:2 " }), { blockId: "block:2" });
+});
+
+test("resolveSessionId reads the session from the block", async () => {
+	assert.equal(await resolveSessionId(runnerReturning({ code: 0 }), "block:01a1"), "session:01a1");
+
+	const quiet: RexRunner = async () => ({ code: 0, stdout: JSON.stringify({ block: {} }), stderr: "" });
+	await assert.rejects(resolveSessionId(quiet, "block:01a1"), (error: unknown) => {
+		assert.ok(error instanceof RexUnavailableError);
+		assert.match(error.message, /no session/);
+		return true;
+	});
+
+	const failing: RexRunner = async () => ({ code: 1, stdout: "", stderr: "block not found" });
+	await assert.rejects(resolveSessionId(failing, "block:01a1"), (error: unknown) => {
+		assert.ok(error instanceof RexUnavailableError);
+		assert.match(error.message, /rex block inspect/);
+		assert.match(error.hint, /block not found/);
+		return true;
+	});
 });
 
 test("performArgs targets pane.insert_path on the given block and session", () => {
-	const args = performArgs("client:app", context);
+	const args = performArgs("client:app", { blockId: "block:01a1", sessionId: "session:01a1" });
 	assert.deepEqual(args.slice(0, 3), ["api", "call", "client.perform"]);
 
 	const payload = JSON.parse(args[3] ?? "");
@@ -84,19 +115,63 @@ test("a timeout means the picker is still open", async () => {
 	assert.equal(result.opened, true);
 });
 
-test("only an app client is used, and its absence is explained", async () => {
-	assert.equal(await findAppClientId(runnerReturning({ code: 0 })), "client:app");
+test("only an app client attached to this session is used", async () => {
+	assert.equal(await findAppClientId(runnerReturning({ code: 0 }), "block:01a1"), "client:app");
+
+	// discovery must scope the listing to the block, not to every app on the host
+	const seen: string[][] = [];
+	const recording: RexRunner = async (args) => {
+		seen.push(args);
+		return { code: 0, stdout: appList, stderr: "" };
+	};
+	await findAppClientId(recording, "block:01a1");
+	assert.deepEqual(seen[0], ["client", "ls", "-s", "block:01a1", "--json"]);
 
 	const noApps: RexRunner = async () => ({
 		code: 0,
 		stdout: JSON.stringify({ clients: [{ client_id: "client:peer", principal: { kind: "peer" } }] }),
 		stderr: "",
 	});
-	await assert.rejects(findAppClientId(noApps), (error: unknown) => {
+	await assert.rejects(findAppClientId(noApps, "block:01a1"), (error: unknown) => {
 		assert.ok(error instanceof RexUnavailableError);
 		assert.match(error.hint, /Open Rex\.app/);
 		return true;
 	});
+});
+
+test("the picker performs the call with the block-reported session", async () => {
+	const calls: string[] = [];
+	const bodies: string[] = [];
+	const recording: RexRunner = async (args) => {
+		calls.push(args.join(" "));
+		if (args[0] === "client") return { code: 0, stdout: appList, stderr: "" };
+		if (args[0] === "block") return { code: 0, stdout: blockInspect, stderr: "" };
+		if (args[0] === "api") {
+			bodies.push(args[3] ?? "");
+			return { code: 0, stdout: "", stderr: "" };
+		}
+		throw new Error(`unexpected call: ${args.join(" ")}`);
+	};
+
+	const result = await openRexPicker({ context, run: recording });
+	assert.equal(result.opened, true);
+	assert.equal(calls.length, 3);
+	assert.match(calls[0] ?? "", /^block inspect block:01a1 --json$/);
+	assert.match(calls[1] ?? "", /^client ls -s block:01a1 --json$/);
+	const payload = JSON.parse(bodies[0] ?? "");
+	assert.equal(payload.session_id, "session:01a1");
+	assert.equal(payload.block_id, "block:01a1");
+});
+
+test("a dead pane stops the picker with a named reason", async () => {
+	const dead: RexRunner = async (args) => {
+		if (args[0] === "client") return { code: 0, stdout: appList, stderr: "" };
+		return { code: 1, stdout: "", stderr: "block not found" };
+	};
+
+	const result = await openRexPicker({ context, run: dead });
+	assert.equal(result.opened, false);
+	assert.match(result.reason ?? "", /rex block inspect/);
 });
 
 test("the guard opens on a bare @ and leaves typed paths alone", () => {
