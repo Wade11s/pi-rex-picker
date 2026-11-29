@@ -33,15 +33,19 @@ The table covers the paths you change. Regenerate the full file list with
 
 ## Rex calls
 
-The extension makes two calls per pick.
+The extension makes three calls per pick. Rex sets `REX_BLOCK` only, so the session
+comes from the block, never from the environment:
 
 ```
-rex client ls --json
+rex block inspect "$REX_BLOCK" --json
+rex client ls -s "$REX_BLOCK" --json
 rex api call client.perform '{"client_id":"…","action":"pane.insert_path","block_id":"…","session_id":"…","origin":"cli","timeout_ms":30000}'
 ```
 
-Discovery keeps the single client whose `info.kind` is `"app"`. A client without
-`info`, such as the CLI's own connection, is skipped.
+The session comes from `rex block inspect`'s `session_id`, which is the session that
+holds the Pi block. Discovery lists the `app` clients attached to this session and
+keeps the single one. A client without `info`, such as the CLI's own connection, is
+skipped.
 
 `pane.insert_path` takes no arguments. Rex opens its Insert Path pane, and the path the
 user picks goes into the block named by `block_id`, which is the Pi block.
@@ -53,7 +57,8 @@ user picks goes into the block named by `block_id`, which is the Pi block.
 | `Turn on Remote Control in Rex > Settings > Rex Server` | Rex answered with status 403 |
 | `No Rex app client is connected.` | No client reported `info.kind` `"app"` |
 | `Found 2 connected Rex app clients (…)` | More than one app client is connected |
-| `Rex file picker needs a Rex terminal: REX_SESSION and REX_BLOCK are not set, so Pi's own @ picker is used instead.` | Pi is not running inside Rex |
+| `Rex file picker needs a Rex terminal: REX_BLOCK is not set, so Pi's own @ picker is used instead.` | Pi is not running inside Rex |
+| `Rex did not answer 'rex block inspect'` plus the CLI error | The Pi block is gone, or the server is down |
 | `Rex did not answer` plus the CLI error | The `rex` binary is missing, or the server is down |
 | `Rex returned a client list that is not JSON.` | The CLI and the app disagree on the payload |
 

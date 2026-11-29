@@ -1,6 +1,8 @@
 import { spawn } from "node:child_process";
 
-export type RexContext = { sessionId: string; blockId: string };
+export type RexContext = { blockId: string };
+
+export type RexResolvedContext = { blockId: string; sessionId: string };
 
 export type RexResult = { code: number; stdout: string; stderr: string };
 
@@ -18,7 +20,8 @@ const TIMED_OUT = /timeout|timed out|deadline exceeded/i;
 const ABORTED_CODE = 130;
 
 const NO_CONTEXT_REASON =
-	"Rex file picker needs a Rex terminal: REX_SESSION and REX_BLOCK are not set, so Pi's own @ picker is used instead.";
+	"Rex file picker needs a Rex terminal: REX_BLOCK is not set, so Pi's own @ picker is used instead.";
+const BLOCK_HINT = "Check that the Rex pane holding $REX_BLOCK still exists.";
 const CANCELLED_REASON = "Rex file picker cancelled.";
 
 export class RexUnavailableError extends Error {
@@ -32,10 +35,9 @@ export class RexUnavailableError extends Error {
 }
 
 export function readRexContext(env: Record<string, string | undefined>): RexContext | undefined {
-	const sessionId = env.REX_SESSION?.trim();
 	const blockId = env.REX_BLOCK?.trim();
-	if (!sessionId || !blockId) return undefined;
-	return { sessionId, blockId };
+	if (!blockId) return undefined;
+	return { blockId };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -63,8 +65,35 @@ function appClients(payload: Record<string, unknown>): Array<{ id: string; name:
 	return apps;
 }
 
-export async function findAppClientId(run: RexRunner): Promise<string> {
-	const listing = await run(["client", "ls", "--json"]);
+export async function resolveSessionId(run: RexRunner, blockId: string): Promise<string> {
+	const result = await run(["block", "inspect", blockId, "--json"]);
+	if (result.code !== 0) {
+		throw new RexUnavailableError(
+			"Rex did not answer `rex block inspect`.",
+			firstLine(result.stderr) || BLOCK_HINT,
+		);
+	}
+
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(result.stdout);
+	} catch {
+		throw new RexUnavailableError(
+			"Rex returned a block inspection that is not JSON.",
+			"Check that the `rex` CLI matches the running Rex.app version.",
+		);
+	}
+	if (!isRecord(parsed) || typeof parsed.session_id !== "string" || parsed.session_id.length === 0) {
+		throw new RexUnavailableError(
+			"Rex returned a block inspection that names no session.",
+			"Check that the `rex` CLI matches the running Rex.app version.",
+		);
+	}
+	return parsed.session_id;
+}
+
+export async function findAppClientId(run: RexRunner, blockId: string): Promise<string> {
+	const listing = await run(["client", "ls", "-s", blockId, "--json"]);
 	if (listing.code !== 0) {
 		throw new RexUnavailableError(
 			"Rex did not answer `rex client ls`.",
@@ -103,7 +132,8 @@ export async function findAppClientId(run: RexRunner): Promise<string> {
 	);
 }
 
-export function performArgs(clientId: string, context: RexContext): string[] {	return [
+export function performArgs(clientId: string, context: RexResolvedContext): string[] {
+	return [
 		"api",
 		"call",
 		"client.perform",
@@ -161,9 +191,11 @@ export async function openRexPicker(opts: {
 	if (signal?.aborted) return { opened: false, reason: CANCELLED_REASON };
 
 	try {
-		const clientId = await findAppClientId(run);
+		const sessionId = await resolveSessionId(run, context.blockId);
 		if (signal?.aborted) return { opened: false, reason: CANCELLED_REASON };
-		const result = await run(performArgs(clientId, context));
+		const clientId = await findAppClientId(run, context.blockId);
+		if (signal?.aborted) return { opened: false, reason: CANCELLED_REASON };
+		const result = await run(performArgs(clientId, { ...context, sessionId }));
 		if (signal?.aborted) return { opened: false, reason: CANCELLED_REASON };
 		return outcomeFromCall(result);
 	} catch (error) {
